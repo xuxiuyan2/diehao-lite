@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tauri::AppHandle;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -950,65 +950,19 @@ fn snapshot_to_attachments(snapshot: Option<&PageSnapshot>, allow_vision: bool) 
   }]
 }
 
+// Lite 版：浏览器扩展已整体移除，不再内嵌 browser-extension/ 文件。
+// 原版用 include_str!/include_bytes! 把扩展文件编译进程序，Lite 删掉该目录后
+// 若保留引用，Rust 编译会因文件不存在直接失败（GitHub Actions 构建失败原因）。
 pub fn bundled_extension_version() -> &'static str {
-  static VERSION: OnceLock<String> = OnceLock::new();
-  VERSION
-    .get_or_init(|| {
-      serde_json::from_str::<Value>(include_str!("../../browser-extension/manifest.json"))
-        .ok()
-        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(str::trim).map(ToString::to_string))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "0.2.5".to_string())
-    })
-    .as_str()
+  "0.0.0"
 }
 
-pub fn ensure_bundled_extension_up_to_date(app_data_dir: &Path) {
-  let root = app_data_dir.join("browser-extension");
-  if !root.exists() {
-    return;
-  }
-  let target = bundled_extension_version();
-  let disk_ver = std::fs::read_to_string(root.join("manifest.json"))
-    .ok()
-    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-    .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(str::trim).map(ToString::to_string));
-  if disk_ver.as_deref() != Some(target) {
-    let _ = export_bundled_extension(app_data_dir);
-  }
+pub fn ensure_bundled_extension_up_to_date(_app_data_dir: &Path) {
+  // Lite 版无内嵌扩展，无需同步。
 }
 
-pub fn export_bundled_extension(app_data_dir: &Path) -> Result<PathBuf, String> {
-  let root = app_data_dir.join("browser-extension");
-  let icons_dir = root.join("icons");
-  std::fs::create_dir_all(&icons_dir)
-    .map_err(|e| format!("创建扩展目录失败: {e}"))?;
-
-  let text_files: &[(&str, &[u8])] = &[
-    ("manifest.json", include_bytes!("../../browser-extension/manifest.json")),
-    ("_locales/zh_CN/messages.json", include_bytes!("../../browser-extension/_locales/zh_CN/messages.json")),
-    ("_locales/en/messages.json", include_bytes!("../../browser-extension/_locales/en/messages.json")),
-    ("background.js", include_bytes!("../../browser-extension/background.js")),
-    ("cdp_engine.js", include_bytes!("../../browser-extension/cdp_engine.js")),
-    ("takeover_overlay.js", include_bytes!("../../browser-extension/takeover_overlay.js")),
-    ("content_bridge.js", include_bytes!("../../browser-extension/content_bridge.js")),
-    ("sidepanel.html", include_bytes!("../../browser-extension/sidepanel.html")),
-    ("sidepanel.css", include_bytes!("../../browser-extension/sidepanel.css")),
-    ("sidepanel.js", include_bytes!("../../browser-extension/sidepanel.js")),
-    ("icons/32.png", include_bytes!("../../browser-extension/icons/32.png")),
-    ("icons/64.png", include_bytes!("../../browser-extension/icons/64.png")),
-    ("icons/128.png", include_bytes!("../../browser-extension/icons/128.png")),
-  ];
-
-  for (rel, bytes) in text_files {
-    let dest = root.join(rel);
-    if let Some(parent) = dest.parent() {
-      std::fs::create_dir_all(parent).map_err(|e| format!("创建扩展子目录失败: {e}"))?;
-    }
-    std::fs::write(&dest, bytes).map_err(|e| format!("写入扩展文件 {rel} 失败: {e}"))?;
-  }
-
-  Ok(root)
+pub fn export_bundled_extension(_app_data_dir: &Path) -> Result<PathBuf, String> {
+  Err("此版本已移除浏览器扩展功能".to_string())
 }
 
 #[derive(Default)]
