@@ -396,6 +396,22 @@ fn manifest_to_update_result(
 }
 
 pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, String> {
+  // Lite 版硬禁用官方更新：更新源指向原仓库，装上官方版会把砍掉的
+  // 电脑操控/远程/MCP/遥测全部带回来。Lite 的更新只走自有仓库重新构建。
+  let current_version = app.package_info().version.to_string();
+  return Ok(UpdateCheckResult {
+    current_version: current_version.clone(),
+    latest_version: current_version,
+    has_update: false,
+    release_notes: "Lite 版已禁用官方更新检查，避免被官方完整版覆盖。需要新版时从自有仓库下载重新构建的安装包覆盖安装。".to_string(),
+    pub_date: None,
+    download_url: None,
+    sha256: None,
+    filename: None,
+    size: None,
+    release_page_url: RELEASES_PAGE_URL.to_string(),
+  });
+  #[allow(unreachable_code)]
   let current_version = app.package_info().version.to_string();
   let platform_key = crate::platform::current_platform_name();
   let user_agent = format!("multi-agent-account-manager/{current_version}");
@@ -896,6 +912,10 @@ pub async fn download_and_install_update(
   app: &AppHandle,
   req: InstallUpdateRequest,
 ) -> Result<InstallUpdateOutcome, String> {
+  // Lite 版硬禁用应用内下载安装更新（见 check_for_updates 说明）。
+  let _ = (app, &req);
+  return Err("Lite 版已禁用应用内更新安装，避免被官方完整版覆盖。".to_string());
+  #[allow(unreachable_code)]
   let validated_url = validate_download_url(&req.download_url)?;
   let _guard = UpdateLockGuard::try_acquire()?;
   let current_version = app.package_info().version.to_string();
