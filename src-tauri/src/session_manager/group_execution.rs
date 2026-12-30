@@ -1,5 +1,33 @@
 use super::*;
 
+fn strip_history_summary_for_api(user_section: &str) -> String {
+  let Some(start) = user_section.find("[上文纪要]") else {
+    return user_section.to_string();
+  };
+  let after_start = &user_section[start..];
+  let markers = [
+    "\n\n[接力标记说明]",
+    "\n\n[当前问题]",
+    "\n\n【",
+    "\n\n问题：\n",
+  ];
+  let next_pos = markers
+    .iter()
+    .filter_map(|m| after_start.find(m))
+    .min();
+  let prefix = user_section[..start].trim_end();
+  let suffix = match next_pos {
+    Some(rel) => after_start[rel..].trim_start(),
+    None => "",
+  };
+  match (prefix.is_empty(), suffix.is_empty()) {
+    (true, true) => user_section.to_string(),
+    (true, false) => suffix.to_string(),
+    (false, true) => prefix.to_string(),
+    (false, false) => format!("{prefix}\n\n{suffix}"),
+  }
+}
+
 impl SessionManager {
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn try_protocol_member_turn(
@@ -59,6 +87,9 @@ impl SessionManager {
                   .map(|g| g.name.trim().to_string())
                   .filter(|s| !s.is_empty())
                   .unwrap_or_else(|| group_id.chars().take(8).collect());
+                let muse_session_mode = group_opt
+                  .map(|g| g.effective_muse_session_mode(member_key))
+                  .unwrap_or("side_chat");
                 let bound = group_opt
                   .and_then(|g| g.thread_bindings.iter().find(|tb| &tb.member == member_key))
                   .map(|tb| tb.thread_url.clone())
@@ -77,14 +108,22 @@ impl SessionManager {
                       .find(|p| p.agent_uid == aid)
                       .map(|p| format!("https://cue.im/chat/{}", p.session_uid))
                   });
-                Ok((true, proxy, acc.timezone.clone(), spec.info.entry_url, bound, group_name))
+                Ok((
+                  true,
+                  proxy,
+                  acc.timezone.clone(),
+                  spec.info.entry_url,
+                  bound,
+                  group_name,
+                  muse_session_mode,
+                ))
               }
             }
           }
         }
       }
     };
-    let (enabled, proxy_url, timezone, entry_url, bound_thread_url, group_name) = match setup {
+    let (enabled, proxy_url, timezone, entry_url, mut bound_thread_url, group_name, muse_session_mode) = match setup {
       Ok(val) => val,
       Err(SetupAbort::Fallback) => return None,
       Err(SetupAbort::MobileError(msg)) => {
@@ -142,22 +181,21 @@ impl SessionManager {
       return None;
     };
     let followup_atts = crate::desktop_tools::take_group_followup_attachments(msg_id);
+    let needs_binary_uploads = member_key.provider_id.is_hark()
+      || member_key.provider_id.is_muse()
+      || member_key.provider_id.is_cue()
+      || member_key.provider_id.is_xiaodou()
+      || member_key.provider_id.is_gemini()
+      || member_key.provider_id.is_dot();
     let user_uploads: Vec<crate::protocol_client::DirectUploadAttachment> = if !followup_atts.is_empty() {
       followup_atts
     } else {
-      let should_attach_uploads = self
-        .should_attach_user_uploads_for_msg(group_id, msg_id, hop_depth, attachment.is_some())
-        .await;
-      if should_attach_uploads {
-        self
-          .load_user_turn_attachments(group_id, user_msg_id)
-          .await
-          .into_iter()
-          .map(|(att, _)| att)
-          .collect()
-      } else {
-        Vec::new()
-      }
+      self
+        .load_turn_attachments_for_msg(group_id, msg_id, user_msg_id, hop_depth, needs_binary_uploads)
+        .await
+        .into_iter()
+        .map(|(att, _)| att)
+        .collect()
     };
     let doc_block_opt = if !user_uploads.is_empty() {
       crate::doc_extract::format_extracted_documents_block(&user_uploads)
@@ -174,6 +212,10 @@ impl SessionManager {
     if !user_uploads.is_empty()
       && !member_key.provider_id.is_hark()
       && !member_key.provider_id.is_muse()
+      && !member_key.provider_id.is_cue()
+      && !member_key.provider_id.is_xiaodou()
+      && !member_key.provider_id.is_gemini()
+      && !member_key.provider_id.is_dot()
     {
       let notes: Vec<String> = user_uploads
         .iter()
@@ -347,145 +389,387 @@ impl SessionManager {
         group_id, msg_id, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
       ))
     };
-    let initial_outcome = if member_key.provider_id.is_hark() {
-      crate::protocol_hark::send_and_poll_reply(
-        proxy_url.as_ref(),
-        &cookie_header,
-        timezone.as_deref(),
-        &prompt,
-        &user_uploads,
-        bound_thread_url.as_deref(),
-        Some(prog_tx.clone()),
-        Some(&checkpoint),
-      )
-      .await
-    } else if member_key.provider_id.is_cue() {
-      let _cue_guard = self.acquire_cue_ws_turn(&base_key.uuid).await;
-      match crate::protocol_cue::send_and_stream_reply_with_meta(
-        proxy_url.as_ref(),
-        &cookie_header,
-        timezone.as_deref(),
-        &prompt,
-        bound_thread_url.as_deref(),
-        None,
-        Some(prog_tx.clone()),
-        Some(&checkpoint),
-      )
-      .await
-      {
-        crate::protocol_client::ProtocolOutcome::Ok(res) => {
-          cue_followup_meta = Some((res.last_event_id, res.assistant_remote_id));
-          crate::protocol_client::ProtocolOutcome::Ok(res.reply)
-        }
-        crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
-          crate::protocol_client::ProtocolOutcome::NeedsAuth(m)
-        }
-        crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => {
-          crate::protocol_client::ProtocolOutcome::FallbackWebView(m)
-        }
-        crate::protocol_client::ProtocolOutcome::NeedsApproval {
-          partial_text,
-          thread_url,
-          approval,
-        } => crate::protocol_client::ProtocolOutcome::NeedsApproval {
-          partial_text,
-          thread_url,
-          approval,
-        },
-      }
-    } else if member_key.provider_id.is_xiaodou() {
-      crate::protocol_xiaodou::send_and_stream_reply_in_channel(
-        proxy_url.as_ref(),
-        &cookie_header,
-        &prompt,
-        false,
-        bound_thread_url.as_deref(),
-        true,
-        Some(prog_tx.clone()),
-        Some(&checkpoint),
-      )
-      .await
-    } else if member_key.provider_id.is_gemini() {
-      crate::protocol_gemini::send_and_stream_reply(
-        &dot_profile_dir,
-        &base_key.uuid,
-        proxy_url.as_ref(),
-        &cookie_header,
-        &prompt,
-        &user_uploads,
-        bound_thread_url.as_deref(),
-        Some(prog_tx.clone()),
-      )
-      .await
-    } else if member_key.provider_id.is_dot() {
-      self.cancel_dot_watcher(&format!("group:{group_id}:{msg_id}:{}", base_key.uuid));
-      let dot_prompt = if await_dispatch {
-        crate::group_orchestrator::dot_dispatch_instruction(&prompt)
-      } else {
-        prompt.clone()
-      };
-      let checkpoint = |receipt| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
-        Box::pin(self.store_group_submission(group_id, msg_id, receipt, true, None))
-      };
-      let result = crate::protocol_dot::send_and_stream_reply_with_meta(
-        &dot_profile_dir,
-        proxy_url.as_ref(),
-        &cookie_header,
-        &dot_prompt,
-        bound_thread_url.as_deref(),
-        Some(prog_tx.clone()),
-        Some(&checkpoint),
-        await_dispatch,
-      ).await;
-      match result {
-        crate::protocol_client::ProtocolOutcome::Ok(res) => {
-          dot_complete = res.complete;
-          dot_followup_meta = res.followup_meta;
-          crate::protocol_client::ProtocolOutcome::Ok(res.reply)
-        }
-        crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
-          crate::protocol_client::ProtocolOutcome::NeedsAuth(m)
-        }
-        crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => {
-          crate::protocol_client::ProtocolOutcome::FallbackWebView(m)
-        }
-        crate::protocol_client::ProtocolOutcome::NeedsApproval {
-          partial_text,
-          thread_url,
-          approval,
-        } => crate::protocol_client::ProtocolOutcome::NeedsApproval {
-          partial_text,
-          thread_url,
-          approval,
-        },
-      }
+    let mut active_muse_key = base_key.clone();
+    let mut active_proxy_url = proxy_url.clone();
+    let mut active_cookie_header = cookie_header.clone();
+    let mut switched_from_alias: Option<String> = None;
+    let mut switched_to_alias: Option<String> = None;
+    let orig_member_alias = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == base_key.provider_id && a.uuid == base_key.uuid)
+        .map(|a| a.alias.clone())
+        .unwrap_or_else(|| base_key.uuid.clone())
+    };
+    let (auto_sw_enabled, max_switches) = if member_key.provider_id.is_muse() {
+      self.muse_video_switch_config().await
     } else {
-      let muse_group_title = format!("叠号群聊 · {group_name}");
-      self
-        .send_muse_group_protocol_with_tracking(
-          &base_key,
+      (false, 0)
+    };
+    let mut tried_uuids: HashSet<String> = HashSet::from([base_key.uuid.clone()]);
+    let mut switch_count = 0u8;
+    if member_key.provider_id.is_muse()
+      && auto_sw_enabled
+      && crate::protocol_muse::is_likely_muse_video_prompt(&prompt)
+    {
+      if let Some(reason) = self.muse_video_quota_unavailable_reason(&base_key.uuid).await {
+        if let Some((next_key, next_alias)) = self
+          .pick_next_muse_video_fallback(&base_key.uuid, &tried_uuids, true)
+          .await
+        {
+          tried_uuids.insert(next_key.uuid.clone());
+          let next_cookie = self
+            .read_protocol_cookie_header_for_key(app, &next_key)
+            .await
+            .unwrap_or_default();
+          if !next_cookie.trim().is_empty() {
+            let next_proxy = {
+              let locked = self.inner.lock().await;
+              locked
+                .store
+                .accounts
+                .iter()
+                .find(|a| a.provider_id == next_key.provider_id && a.uuid == next_key.uuid)
+                .and_then(|a| {
+                  Self::resolve_account_effective_proxy(&locked.store, a)
+                    .ok()
+                    .flatten()
+                })
+            };
+            switch_count = switch_count.saturating_add(1);
+            let _ = prog_tx.send(format!(
+              "当前账号{reason}，按实时额度自动切换至 {next_alias} 发送..."
+            ));
+            active_muse_key = next_key;
+            active_proxy_url = next_proxy;
+            active_cookie_header = next_cookie;
+            switched_from_alias = Some(orig_member_alias.clone());
+            switched_to_alias = Some(next_alias);
+            bound_thread_url = None;
+          }
+        }
+      }
+    }
+    let mut initial_outcome = crate::protocol_client::ProtocolOutcome::FallbackWebView(String::new());
+    let mut proto_stop_rx = self.subscribe_group_stop(group_id);
+    for proto_attempt in 0..2usize {
+      if proto_attempt > 0 {
+        cue_followup_meta = None;
+        dot_followup_meta = None;
+        dot_complete = true;
+      }
+      let attempt_fut = async {
+        if member_key.provider_id.is_hark() {
+          Box::pin(crate::protocol_hark::send_and_poll_reply(
+            proxy_url.as_ref(),
+            &cookie_header,
+            timezone.as_deref(),
+            &prompt,
+            &user_uploads,
+            bound_thread_url.as_deref(),
+            Some(prog_tx.clone()),
+            Some(&checkpoint),
+          ))
+          .await
+        } else if member_key.provider_id.is_cue() {
+          let _cue_guard = self.acquire_cue_ws_turn(&base_key.uuid).await;
+          match Box::pin(crate::protocol_cue::send_and_stream_reply_with_meta(
+            proxy_url.as_ref(),
+            &cookie_header,
+            timezone.as_deref(),
+            &prompt,
+            &user_uploads,
+            bound_thread_url.as_deref(),
+            None,
+            Some(prog_tx.clone()),
+            Some(&checkpoint),
+          ))
+          .await
+          {
+            crate::protocol_client::ProtocolOutcome::Ok(res) => {
+              cue_followup_meta = Some((res.last_event_id, res.assistant_remote_id));
+              crate::protocol_client::ProtocolOutcome::Ok(res.reply)
+            }
+            crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
+              crate::protocol_client::ProtocolOutcome::NeedsAuth(m)
+            }
+            crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => {
+              crate::protocol_client::ProtocolOutcome::FallbackWebView(m)
+            }
+            crate::protocol_client::ProtocolOutcome::NeedsApproval {
+              partial_text,
+              thread_url,
+              approval,
+            } => crate::protocol_client::ProtocolOutcome::NeedsApproval {
+              partial_text,
+              thread_url,
+              approval,
+            },
+          }
+        } else if member_key.provider_id.is_xiaodou() {
+          Box::pin(crate::protocol_xiaodou::send_and_stream_reply_with_attachments_in_channel(
+            proxy_url.as_ref(),
+            &cookie_header,
+            &prompt,
+            &user_uploads,
+            false,
+            bound_thread_url.as_deref(),
+            true,
+            Some(prog_tx.clone()),
+            Some(&checkpoint),
+          ))
+          .await
+        } else if member_key.provider_id.is_gemini() {
+          Box::pin(crate::protocol_gemini::send_and_stream_reply(
+            &dot_profile_dir,
+            &base_key.uuid,
+            proxy_url.as_ref(),
+            &cookie_header,
+            &prompt,
+            &user_uploads,
+            bound_thread_url.as_deref(),
+            Some(prog_tx.clone()),
+          ))
+          .await
+        } else if member_key.provider_id.is_dot() {
+          self.cancel_dot_watcher(&format!("group:{group_id}:{msg_id}:{}", base_key.uuid));
+          let dot_prompt = if await_dispatch {
+            crate::group_orchestrator::dot_dispatch_instruction(&prompt)
+          } else {
+            prompt.clone()
+          };
+          let checkpoint = |receipt| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+            Box::pin(self.store_group_submission(group_id, msg_id, receipt, true, None))
+          };
+          let result = Box::pin(crate::protocol_dot::send_and_stream_reply_with_attachments_and_meta(
+            &dot_profile_dir,
+            proxy_url.as_ref(),
+            &cookie_header,
+            &dot_prompt,
+            &user_uploads,
+            bound_thread_url.as_deref(),
+            Some(prog_tx.clone()),
+            Some(&checkpoint),
+            await_dispatch,
+          )).await;
+          match result {
+            crate::protocol_client::ProtocolOutcome::Ok(res) => {
+              dot_complete = res.complete;
+              dot_followup_meta = res.followup_meta;
+              crate::protocol_client::ProtocolOutcome::Ok(res.reply)
+            }
+            crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
+              crate::protocol_client::ProtocolOutcome::NeedsAuth(m)
+            }
+            crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => {
+              crate::protocol_client::ProtocolOutcome::FallbackWebView(m)
+            }
+            crate::protocol_client::ProtocolOutcome::NeedsApproval {
+              partial_text,
+              thread_url,
+              approval,
+            } => crate::protocol_client::ProtocolOutcome::NeedsApproval {
+              partial_text,
+              thread_url,
+              approval,
+            },
+          }
+        } else {
+          self.cancel_group_muse_watcher(&active_muse_key.uuid, group_id);
+          let _preswitch_channel_guard = if active_muse_key != base_key {
+            Some(self.acquire_account_protocol_channel(&active_muse_key).await)
+          } else {
+            None
+          };
+          if muse_session_mode == "main" {
+            Box::pin(self.send_muse_protocol_with_tracking(
+              &active_muse_key,
+              active_proxy_url.as_ref(),
+              &active_cookie_header,
+              &prompt,
+              &user_uploads,
+              Some(prog_tx.clone()),
+              Some(&checkpoint),
+            ))
+            .await
+          } else {
+            let muse_group_title = format!("叠号群聊 · {group_name}");
+            let (res, resolved_turl) = Box::pin(self.send_muse_group_protocol_with_tracking(
+              &active_muse_key,
+              &muse_group_title,
+              bound_thread_url.as_deref(),
+              active_proxy_url.as_ref(),
+              &active_cookie_header,
+              &prompt,
+              &user_uploads,
+              Some(prog_tx.clone()),
+              Some(&checkpoint),
+            ))
+            .await;
+            if active_muse_key == base_key {
+              if let Some(turl) = resolved_turl {
+                self
+                  .save_group_thread_url_binding(app, group_id, member_key, turl.clone())
+                  .await;
+                bound_thread_url = Some(turl);
+              }
+            }
+            res
+          }
+        }
+      };
+      let attempt_outcome = tokio::select! {
+        _ = proto_stop_rx.changed() => {
+          drop(prog_tx);
+          let _ = fwd_handle.await;
+          return Some(None);
+        }
+        res = attempt_fut => res,
+      };
+      let should_retry_pre_send = proto_attempt == 0
+        && matches!(
+          &attempt_outcome,
+          crate::protocol_client::ProtocolOutcome::FallbackWebView(reason)
+            if crate::protocol_client::is_transient_pre_send_error_message(reason)
+        )
+        && {
+          let locked = self.inner.lock().await;
+          locked
+            .store
+            .group_chats
+            .iter()
+            .find(|group| group.id == group_id)
+            .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
+            .is_some_and(|message| {
+              let manually_stopped = message.status == GroupReplyStatus::Error
+                && message.error.as_deref() == Some("已手动停止接力");
+              let submitted = message.task.as_ref().is_some_and(|task| {
+                task.submission_unconfirmed
+                  || task.dot_receipt.as_ref().is_some_and(|r| r.sent_msg_id.is_some())
+              });
+              !manually_stopped && !submitted
+            })
+        };
+      if should_retry_pre_send {
+        crate::protocol_client::evict_protocol_http_client(proxy_url.as_ref());
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        continue;
+      }
+      initial_outcome = attempt_outcome;
+      break;
+    }
+    let approval_bound_url = if member_key.provider_id.is_muse() && (muse_session_mode == "main" || active_muse_key != base_key) {
+      None
+    } else {
+      bound_thread_url.as_deref()
+    };
+    let mut outcome = Box::pin(auto_resolve_protocol_approvals(
+      &active_muse_key.provider_id,
+      active_proxy_url.as_ref(),
+      &active_cookie_header,
+      approval_bound_url,
+      &self.auto_approve,
+      true,
+      initial_outcome,
+      Some(prog_tx.clone()),
+    ))
+    .await;
+    if member_key.provider_id.is_muse() {
+      loop {
+        let limit_text = match &outcome {
+          crate::protocol_client::ProtocolOutcome::Ok(r)
+            if !r.media.iter().any(|m| m.kind == "video")
+              && crate::protocol_muse::classify_muse_video_limit(&r.text).is_some() =>
+          {
+            Some(r.text.clone())
+          }
+          _ => None,
+        };
+        let Some(reason_text) = limit_text else {
+          if let crate::protocol_client::ProtocolOutcome::Ok(ref r) = outcome {
+            if r.media.iter().any(|m| m.kind == "video") {
+              self.record_muse_video_success(app, &active_muse_key.uuid).await;
+            }
+          }
+          break;
+        };
+        let limit_kind = crate::protocol_muse::classify_muse_video_limit(&reason_text);
+        self
+          .mark_muse_video_quota_cooldown_with_reason(app, &active_muse_key.uuid, Some(&reason_text))
+          .await;
+        if !auto_sw_enabled || switch_count >= max_switches {
+          break;
+        }
+        let Some((next_key, next_alias)) = self
+          .pick_next_muse_video_fallback(&base_key.uuid, &tried_uuids, true)
+          .await
+        else {
+          break;
+        };
+        tried_uuids.insert(next_key.uuid.clone());
+        let next_cookie = self
+          .read_protocol_cookie_header_for_key(app, &next_key)
+          .await
+          .unwrap_or_default();
+        if next_cookie.trim().is_empty() {
+          continue;
+        }
+        let next_proxy = {
+          let locked = self.inner.lock().await;
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == next_key.provider_id && a.uuid == next_key.uuid)
+            .and_then(|a| Self::resolve_account_effective_proxy(&locked.store, a).ok().flatten())
+        };
+        switch_count = switch_count.saturating_add(1);
+        let switch_msg = match limit_kind {
+          Some(crate::protocol_muse::MuseVideoLimitKind::Region) => {
+            format!("当前账号/代理地区不支持视频生成，自动切换至 {next_alias} 重试...")
+          }
+          Some(crate::protocol_muse::MuseVideoLimitKind::Daily) => {
+            format!("当前账号 24h 视频额度已达上限，自动切换至 {next_alias} 重试...")
+          }
+          _ => format!("当前账号本周视频额度已达上限，自动切换至 {next_alias} 重试..."),
+        };
+        let _ = prog_tx.send(switch_msg);
+        active_muse_key = next_key.clone();
+        active_proxy_url = next_proxy;
+        active_cookie_header = next_cookie;
+        switched_from_alias = Some(orig_member_alias.clone());
+        switched_to_alias = Some(next_alias);
+        let _switch_channel_guard = self.acquire_account_protocol_channel(&active_muse_key).await;
+        let muse_group_title = format!("叠号群聊 · {group_name}");
+        let (next_initial, next_resolved_turl) = Box::pin(self.send_muse_group_protocol_with_tracking(
+          &active_muse_key,
           &muse_group_title,
-          bound_thread_url.as_deref(),
-          proxy_url.as_ref(),
-          &cookie_header,
+          None,
+          active_proxy_url.as_ref(),
+          &active_cookie_header,
           &prompt,
           &user_uploads,
           Some(prog_tx.clone()),
           Some(&checkpoint),
-        )
-        .await
-    };
-    let outcome = auto_resolve_protocol_approvals(
-      &member_key.provider_id,
-      proxy_url.as_ref(),
-      &cookie_header,
-      bound_thread_url.as_deref(),
-      &self.auto_approve,
-      true,
-      initial_outcome,
-      Some(prog_tx),
-    )
-    .await;
+        ))
+        .await;
+        outcome = Box::pin(auto_resolve_protocol_approvals(
+          &active_muse_key.provider_id,
+          active_proxy_url.as_ref(),
+          &active_cookie_header,
+          next_resolved_turl.as_deref(),
+          &self.auto_approve,
+          true,
+          next_initial,
+          Some(prog_tx.clone()),
+        ))
+        .await;
+      }
+    }
+    drop(prog_tx);
     let _ = fwd_handle.await;
 
     match outcome {
@@ -497,11 +781,18 @@ impl SessionManager {
           reply.text.chars().count(),
           reply.media.len()
         );
-        let reply_thread_url = reply.thread_url.clone();
+        let actual_reply_thread_url = reply.thread_url.clone();
+        let reply_thread_url = if switched_to_alias.is_some() {
+          None
+        } else {
+          reply.thread_url.clone()
+        };
         if let Some(new_thread_url) = reply.thread_url {
-          self
-            .save_group_thread_url_binding(app, group_id, member_key, new_thread_url)
-            .await;
+          if switched_to_alias.is_none() {
+            self
+              .save_group_thread_url_binding(app, group_id, member_key, new_thread_url)
+              .await;
+          }
         }
         if member_key.provider_id.is_dot()
           && (reply.text.trim().is_empty()
@@ -539,15 +830,21 @@ impl SessionManager {
             }
           }
         }
-        let (clean_text, cached_media) = self
+        let (raw_clean_text, cached_media) = self
           .process_reply_text_and_media(
             reply.text,
             reply.media,
-            &member_key.provider_id,
-            proxy_url.as_ref(),
-            &cookie_header,
+            &active_muse_key.provider_id,
+            active_proxy_url.as_ref(),
+            &active_cookie_header,
           )
           .await;
+        let clean_text = if let (Some(from_a), Some(to_a)) = (&switched_from_alias, &switched_to_alias) {
+          format!("[已从 {from_a} 自动切换至 {to_a}]\n\n{raw_clean_text}")
+        } else {
+          raw_clean_text
+        };
+        let cached_media_count = cached_media.len();
         if !cached_media.is_empty() {
           self
             .update_group_message_media(app, group_id, msg_id, cached_media)
@@ -590,6 +887,47 @@ impl SessionManager {
           tauri::async_runtime::spawn(async move {
             let _ = mgr_q.refresh_cue_account_status(&app_q, &uuid_q).await;
           });
+        } else if member_key.provider_id.is_muse() {
+          if crate::desktop_tools::parse_desktop_action_blocks(&clean_text).is_empty() {
+            let muse_sid = if switched_to_alias.is_some() {
+              actual_reply_thread_url
+                .as_deref()
+                .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
+            } else if muse_session_mode == "main" {
+              None
+            } else {
+              reply_thread_url
+                .as_deref()
+                .or(bound_thread_url.as_deref())
+                .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
+            };
+            let is_choice_card = clean_text.contains("[[muse_options]]")
+              || crate::protocol_muse::muse_text_asks_user_choice(&clean_text);
+            if ((switched_to_alias.is_none() && muse_session_mode == "main") || muse_sid.is_some())
+              && !is_choice_card
+            {
+              let wants_async = crate::protocol_muse::muse_text_promises_async_media(&clean_text)
+                || (cached_media_count == 0
+                  && (crate::protocol_muse::muse_text_mentions_media_kind(raw_user_content)
+                    .is_some()
+                    || crate::protocol_muse::muse_text_mentions_media_kind(&clean_text)
+                      .is_some()));
+              let max_watch_secs = if wants_async { 720 } else { 180 };
+              self.spawn_group_muse_followup_watcher(
+                app,
+                group_id.to_string(),
+                active_muse_key.uuid.clone(),
+                msg_id.to_string(),
+                muse_sid,
+                clean_text.clone(),
+                cached_media_count,
+                None,
+                max_watch_secs,
+                active_proxy_url.clone(),
+                active_cookie_header.clone(),
+              );
+            }
+          }
         } else if member_key.provider_id.is_dot() && !await_dispatch {
           if let Some(dmeta) = dot_followup_meta {
             if crate::desktop_tools::parse_desktop_action_blocks(&clean_text).is_empty() {
@@ -623,7 +961,7 @@ impl SessionManager {
         if member_key.provider_id.is_dot() {
           let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
         }
-        self.invalidate_windows_protocol_cookie_cache(&base_key);
+        self.invalidate_windows_protocol_cookie_cache(&base_account_key(&active_muse_key));
         eprintln!(
           "[protocol] {:?} {} -> NeedsAuth: {}",
           member_key.provider_id, member_key.uuid, reason
@@ -651,6 +989,25 @@ impl SessionManager {
         thread_url,
         approval,
       } => {
+        if switched_to_alias.is_some() {
+          let partial_opt = if partial_text.trim().is_empty() {
+            None
+          } else {
+            Some(partial_text)
+          };
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              partial_opt,
+              Some(Some("切换后的备用账号需要网页端授权确认，请先打开该账号完成确认后重试".to_string())),
+              true,
+            )
+            .await;
+          return Some(None);
+        }
         if let Some(new_thread_url) = thread_url {
           self
             .save_group_thread_url_binding(app, group_id, member_key, new_thread_url)
@@ -685,17 +1042,34 @@ impl SessionManager {
           "group",
           &format!("member {} FallbackWebView: {reason}", member_key.provider_id.as_str()),
         );
-        let (mut submission_unconfirmed, dot_receipt_has_id) = {
+        let (mut submission_unconfirmed, dot_receipt_has_id, has_existing_output) = {
           let locked = self.inner.lock().await;
           locked.store.group_chats.iter().find(|group| group.id == group_id)
             .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
-            .and_then(|message| message.task.as_ref())
-            .map(|task| (
-              task.submission_unconfirmed,
-              task.dot_receipt.as_ref().is_some_and(|r| r.sent_msg_id.is_some()),
-            ))
-            .unwrap_or((false, false))
+            .map(|message| {
+              let task = message.task.as_ref();
+              (
+                task.is_some_and(|t| t.submission_unconfirmed),
+                task.is_some_and(|t| t.dot_receipt.as_ref().is_some_and(|r| r.sent_msg_id.is_some())),
+                !message.content.trim().is_empty() || !message.media.is_empty(),
+              )
+            })
+            .unwrap_or((false, false, false))
         };
+        if has_existing_output && submission_unconfirmed {
+          let mut locked = self.inner.lock().await;
+          if let Some(task) = locked
+            .store
+            .group_chats
+            .iter_mut()
+            .find(|group| group.id == group_id)
+            .and_then(|group| group.messages.iter_mut().find(|message| message.id == msg_id))
+            .and_then(|message| message.task.as_mut())
+          {
+            task.submission_unconfirmed = false;
+          }
+          submission_unconfirmed = false;
+        }
         let definite_dot_unsubmitted = member_key.provider_id.is_dot()
           && !dot_receipt_has_id
           && (reason.contains("HTTP 4")
@@ -706,6 +1080,38 @@ impl SessionManager {
         if definite_dot_unsubmitted {
           let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
           submission_unconfirmed = false;
+        }
+        if submission_unconfirmed
+          && (member_key.provider_id.is_muse()
+            || member_key.provider_id.is_dot()
+            || member_key.provider_id.is_xiaodou())
+        {
+          let patch_opt = {
+            let mut locked = self.inner.lock().await;
+            let mut out = None;
+            if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+              if let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) {
+                if m.error.as_deref() != Some("已手动停止接力") {
+                  m.status = GroupReplyStatus::Reconciling;
+                  m.error = None;
+                  let cloned = m.clone();
+                  locked.persist_or_notify(MessageWrites::Only(msg_id));
+                  out = Some(cloned);
+                }
+              }
+            }
+            out
+          };
+          if let Some(patched_msg) = patch_opt {
+            Self::emit_group_message_patch(app, group_id, &patched_msg);
+            self.spawn_group_auto_reconcile(
+              app.clone(),
+              group_id.to_string(),
+              msg_id.to_string(),
+              reason,
+            );
+            return Some(None);
+          }
         }
         if submission_unconfirmed
           || cfg!(not(desktop))
@@ -1034,20 +1440,19 @@ impl SessionManager {
           || member_key.provider_id.is_dot()
           || member_key.provider_id.is_gemini()
         {
-          proto_done = self
-            .try_protocol_member_turn(
-              app,
-              group_id,
-              member_key,
-              msg_id,
-              user_msg_id,
-              raw_user_content,
-              stage_instruction,
-              fallback_stage_instruction,
-              attachment,
-              hop_depth,
-            )
-            .await;
+          proto_done = Box::pin(self.try_protocol_member_turn(
+            app,
+            group_id,
+            member_key,
+            msg_id,
+            user_msg_id,
+            raw_user_content,
+            stage_instruction,
+            fallback_stage_instruction,
+            attachment,
+            hop_depth,
+          ))
+          .await;
           if proto_done.is_none()
             && (member_key.provider_id.is_cue()
               || member_key.provider_id.is_xiaodou()
@@ -1079,16 +1484,16 @@ impl SessionManager {
         } else {
           #[cfg(desktop)]
           {
-            {
-              let mut locked = self.inner.lock().await;
-              *locked
-                .in_flight_group_members
-                .entry(member_key.clone())
-                .or_insert(0) += 1;
-              Self::apply_desktop_layout_locked(app, &locked);
-            }
             let reply = if let Ok(_permit) = Arc::clone(&self.group_worker_semaphore).acquire_owned().await {
-              self
+              {
+                let mut locked = self.inner.lock().await;
+                *locked
+                  .in_flight_group_members
+                  .entry(member_key.clone())
+                  .or_insert(0) += 1;
+                Self::apply_desktop_layout_locked(app, &locked);
+              }
+              let r = self
                 .execute_webview_member_turn(
                   app,
                   group_id,
@@ -1101,24 +1506,24 @@ impl SessionManager {
                   attachment,
                   hop_depth,
                 )
-                .await
+                .await;
+              {
+                let mut locked = self.inner.lock().await;
+                if let Some(cnt) = locked.in_flight_group_members.get_mut(member_key) {
+                  *cnt = cnt.saturating_sub(1);
+                  if *cnt == 0 {
+                    locked.in_flight_group_members.remove(member_key);
+                  }
+                }
+                if let Some(entry) = locked.warm_pool.get_mut(member_key) {
+                  entry.last_used_ms = now_ms();
+                }
+                Self::apply_desktop_layout_locked(app, &locked);
+              }
+              r
             } else {
               None
             };
-
-            {
-              let mut locked = self.inner.lock().await;
-              if let Some(cnt) = locked.in_flight_group_members.get_mut(member_key) {
-                *cnt = cnt.saturating_sub(1);
-                if *cnt == 0 {
-                  locked.in_flight_group_members.remove(member_key);
-                }
-              }
-              if let Some(entry) = locked.warm_pool.get_mut(member_key) {
-                entry.last_used_ms = now_ms();
-              }
-              Self::apply_desktop_layout_locked(app, &locked);
-            }
             reply
           }
           #[cfg(not(desktop))]
@@ -1141,8 +1546,7 @@ impl SessionManager {
       }
       ResolvedMemberTransport::OpenAiApi { agent }
       | ResolvedMemberTransport::LocalCli { agent } => {
-        self
-          .execute_external_member_turn(
+        Box::pin(self.execute_external_member_turn(
             app,
             group_id,
             member_key,
@@ -1152,22 +1556,21 @@ impl SessionManager {
             raw_user_content,
             stage_instruction,
             hop_depth,
-          )
+          ))
           .await
       }
     };
     drop(member_guard);
 
     if let Some(ref reply_text) = reply_opt {
-      if let Some(followup_prompt) = self
-        .process_ai_note_actions_for_group(
+      if let Some(followup_prompt) = Box::pin(self.process_ai_note_actions_for_group(
           app,
           group_id,
           msg_id,
           reply_text,
           raw_user_content,
           allow_read_followup,
-        )
+        ))
         .await
       {
         if allow_read_followup {
@@ -1196,9 +1599,9 @@ impl SessionManager {
         }
       }
       if !member_key.provider_id.is_external() {
-        if let Some((followup_prompt, followup_atts, aborted)) = self
-          .process_desktop_actions_for_group(app, group_id, member_key, msg_id, reply_text)
-          .await
+        if let Some((followup_prompt, followup_atts, aborted)) =
+          Box::pin(self.process_desktop_actions_for_group(app, group_id, member_key, msg_id, reply_text))
+            .await
         {
           if aborted {
             let combined = format!("{reply_text}\n\n---\n{followup_prompt}");
@@ -1297,14 +1700,15 @@ impl SessionManager {
       return None;
     };
 
-    let should_attach_uploads = self
-      .should_attach_user_uploads_for_msg(group_id, msg_id, hop_depth, false)
+    let user_uploads_with_paths = self
+      .load_turn_attachments_for_msg(
+        group_id,
+        msg_id,
+        user_msg_id,
+        hop_depth,
+        agent.kind == ExternalAgentKind::OpenaiApi,
+      )
       .await;
-    let user_uploads_with_paths = if should_attach_uploads {
-      self.load_user_turn_attachments(group_id, user_msg_id).await
-    } else {
-      Vec::new()
-    };
 
     if !self
       .update_group_message_state(
@@ -1428,11 +1832,27 @@ impl SessionManager {
             );
             loop_res
           } else {
-            group_transport::execute_openai_api_turn_with_attachments(
+            let ext_history = self
+              .build_external_chat_history_messages(
+                group_id,
+                member_key,
+                msg_id,
+                user_msg_id,
+                stage_instruction,
+              )
+              .await;
+            let ext_user_arg = if !ext_history.is_empty() {
+              strip_history_summary_for_api(&user_section)
+            } else {
+              user_section.clone()
+            };
+            group_transport::execute_openai_api_turn_with_history_cancellable(
               agent,
               &system_section,
-              &user_section,
+              &ext_history,
+              &ext_user_arg,
               &uploads_only,
+              Some(self.subscribe_group_stop(group_id)),
               |partial| {
                 let _ = prog_tx.send(partial);
               },
@@ -1443,11 +1863,27 @@ impl SessionManager {
         #[cfg(not(desktop))]
         {
           let _ = (&cu_settings, &mcp_servers);
-          group_transport::execute_openai_api_turn_with_attachments(
+          let ext_history = self
+            .build_external_chat_history_messages(
+              group_id,
+              member_key,
+              msg_id,
+              user_msg_id,
+              stage_instruction,
+            )
+            .await;
+          let ext_user_arg = if !ext_history.is_empty() {
+            strip_history_summary_for_api(&user_section)
+          } else {
+            user_section.clone()
+          };
+          group_transport::execute_openai_api_turn_with_history_cancellable(
             agent,
             &system_section,
-            &user_section,
+            &ext_history,
+            &ext_user_arg,
             &uploads_only,
+            Some(self.subscribe_group_stop(group_id)),
             |partial| {
               let _ = prog_tx.send(partial);
             },
@@ -1465,7 +1901,7 @@ impl SessionManager {
               .iter()
               .map(|(att, path)| {
                 format!(
-                  "[用户附加本地文件: {} ({}, {})]",
+                  "[附加本地文件: {} ({}, {})]",
                   path.display(),
                   att.name,
                   att.mime_type
@@ -1475,9 +1911,14 @@ impl SessionManager {
               .join("\n");
             format!("{full_prompt}\n\n{file_notes}")
           };
-          group_transport::execute_local_cli_turn(agent, &cli_prompt, |partial| {
-            let _ = prog_tx.send(partial);
-          })
+          group_transport::execute_local_cli_turn_cancellable(
+            agent,
+            &cli_prompt,
+            Some(self.subscribe_group_stop(group_id)),
+            |partial| {
+              let _ = prog_tx.send(partial);
+            },
+          )
           .await
         }
         #[cfg(not(desktop))]
@@ -1593,26 +2034,45 @@ impl SessionManager {
     }
     use base64::Engine as _;
     let mut ready_uploads: Vec<crate::protocol_client::DirectUploadAttachment> = Vec::new();
-    for att in uploads {
-      if !att.data_base64.trim().is_empty() {
-        if att.data_base64.len() <= 70_000_000 {
-          ready_uploads.push(att.clone());
+    let pending_to_load: Vec<crate::protocol_client::DirectUploadAttachment> = uploads.to_vec();
+    let loaded = tokio::task::spawn_blocking(move || {
+      const MAX_WEBVIEW_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+      let mut out = Vec::new();
+      let mut total_bytes: usize = 0;
+      for att in pending_to_load {
+        if !att.data_base64.trim().is_empty() {
+          let approx = (att.data_base64.len() / 4) * 3;
+          if att.data_base64.len() <= 70_000_000
+            && total_bytes.saturating_add(approx) <= MAX_WEBVIEW_TOTAL_BYTES
+          {
+            total_bytes = total_bytes.saturating_add(approx);
+            out.push(att);
+          }
+          continue;
         }
-        continue;
-      }
-      if let Some(lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(meta) = std::fs::metadata(lp) {
-          if meta.is_file() && meta.len() <= 50 * 1024 * 1024 {
-            if let Ok(bytes) = std::fs::read(lp) {
-              let mut cloned = att.clone();
-              cloned.data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-              cloned.size = bytes.len();
-              ready_uploads.push(cloned);
+        if let Some(lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+          if let Ok(meta) = std::fs::metadata(lp) {
+            let len = meta.len() as usize;
+            if meta.is_file()
+              && meta.len() <= 50 * 1024 * 1024
+              && total_bytes.saturating_add(len) <= MAX_WEBVIEW_TOTAL_BYTES
+            {
+              if let Ok(bytes) = std::fs::read(lp) {
+                let mut cloned = att.clone();
+                cloned.data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                cloned.size = bytes.len();
+                total_bytes = total_bytes.saturating_add(bytes.len());
+                out.push(cloned);
+              }
             }
           }
         }
       }
-    }
+      out
+    })
+    .await
+    .unwrap_or_default();
+    ready_uploads.extend(loaded);
     if ready_uploads.is_empty() {
       return false;
     }
@@ -1630,6 +2090,7 @@ impl SessionManager {
           .map(|u| u.name.as_str())
           .unwrap_or("");
         let check_js = build_group_check_attached_js(adapter, last_name);
+        let mut ready = false;
         for _ in 0..12 {
           tokio::time::sleep(std::time::Duration::from_millis(450)).await;
           if Self::eval_json_callback(wv, &check_js)
@@ -1637,10 +2098,11 @@ impl SessionManager {
             .and_then(|v| v.get("ready").and_then(|b| b.as_bool()))
             .unwrap_or(false)
           {
+            ready = true;
             break;
           }
         }
-        return true;
+        return ready;
       }
     }
 
@@ -1858,8 +2320,30 @@ impl SessionManager {
       };
 
       let mut effective_prompt_text = prompt_text;
+      let turn_uploads: Vec<crate::protocol_client::DirectUploadAttachment> = self
+        .load_turn_attachments_for_msg(group_id, msg_id, user_msg_id, hop_depth, true)
+        .await
+        .into_iter()
+        .map(|(att, _)| att)
+        .collect();
       if let Some(att) = attachment {
-        let attached_ok = Self::try_attach_file_in_webview(&wv, &adapter, att).await;
+        let had_combined = !turn_uploads.is_empty();
+        let attached_ok = if had_combined {
+          use base64::Engine as _;
+          let mut combined = Vec::with_capacity(turn_uploads.len() + 1);
+          combined.push(crate::protocol_client::DirectUploadAttachment {
+            name: att.filename.clone(),
+            mime_type: "text/markdown".to_string(),
+            size: att.content.len(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(att.content.as_bytes()),
+            local_path: None,
+            extracted_text: None,
+          });
+          combined.extend(turn_uploads.iter().cloned());
+          Self::try_attach_binary_files_in_webview(&wv, &adapter, &combined).await
+        } else {
+          Self::try_attach_file_in_webview(&wv, &adapter, att).await
+        };
         if !attached_ok {
           if let Some(fb_stage) = fallback_stage_instruction {
             if let Some((_, _, fb_prompt, fb_fingerprint, fb_context_ids)) = self
@@ -1880,20 +2364,12 @@ impl SessionManager {
               context_ids = fb_context_ids;
             }
           }
+          if !had_combined && !turn_uploads.is_empty() {
+            let _ = Self::try_attach_binary_files_in_webview(&wv, &adapter, &turn_uploads).await;
+          }
         }
-      } else if self
-        .should_attach_user_uploads_for_msg(group_id, msg_id, hop_depth, false)
-        .await
-      {
-        let uploads: Vec<crate::protocol_client::DirectUploadAttachment> = self
-          .load_user_turn_attachments(group_id, user_msg_id)
-          .await
-          .into_iter()
-          .map(|(att, _)| att)
-          .collect();
-        if !uploads.is_empty() {
-          let _ = Self::try_attach_binary_files_in_webview(&wv, &adapter, &uploads).await;
-        }
+      } else if !turn_uploads.is_empty() {
+        let _ = Self::try_attach_binary_files_in_webview(&wv, &adapter, &turn_uploads).await;
       }
 
       if let Err(error) = self.store_group_submission(
@@ -1925,6 +2401,9 @@ impl SessionManager {
         };
         if should_refocus_manager {
           if let Some(mgr_wv) = app.get_webview("manager") {
+            #[cfg(windows)]
+            platform::focus_desktop_webview(&mgr_wv);
+            #[cfg(not(windows))]
             let _ = mgr_wv.set_focus();
           }
         }
@@ -1987,8 +2466,15 @@ impl SessionManager {
       let mut last_pushed_is_transient = false;
       let mut poll_eval_misses = 0usize;
       let mut delivered_context = Some(context_ids);
+      let poll_stop_ver = self.group_stop_version(group_id);
       for _ in 0..420 {
+        if self.group_stop_version(group_id) != poll_stop_ver {
+          return None;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        if self.group_stop_version(group_id) != poll_stop_ver {
+          return None;
+        }
         let res = match Self::eval_json_callback(&wv, &poll_js).await {
           Some(v) => {
             poll_eval_misses = 0;
@@ -2326,6 +2812,84 @@ impl SessionManager {
               .await;
             return None;
           }
+          "timeout_reconcile" => {
+            let sync_js = build_group_sync_latest_js(&adapter, &effective_prompt_text, true);
+            if let Some(sync_res) = Self::eval_json_callback(&wv, &sync_js).await {
+              let raw_sync = sync_res
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+              let mut recovered_text = Self::clean_extracted_reply_text(&raw_sync);
+              if adapter.id == "hark" && !recovered_text.trim().is_empty() {
+                recovered_text = self
+                  .extract_hark_expanded_card_if_needed(&wv, &recovered_text)
+                  .await;
+                recovered_text = Self::clean_extracted_reply_text(&recovered_text);
+              }
+              if !recovered_text.trim().is_empty() {
+                let updated_done = self
+                  .update_group_message_state(
+                    app,
+                    group_id,
+                    msg_id,
+                    GroupReplyStatus::Done,
+                    Some(recovered_text.clone()),
+                    Some(None),
+                    true,
+                  )
+                  .await;
+                if updated_done {
+                  self
+                    .persist_group_thread_binding(
+                      app,
+                      group_id,
+                      member_key,
+                      pre_send_norm.as_deref(),
+                      &wv,
+                      &adapter,
+                    )
+                    .await;
+                  return Some(recovered_text);
+                }
+                return None;
+              }
+            }
+            let fallback_err = err_opt.unwrap_or_else(|| "发送后暂未检测到回复，正在自动同步…".to_string());
+            let _ = self
+              .store_group_submission(group_id, msg_id, None, true, Some(&effective_prompt_text))
+              .await;
+            let patch_opt = {
+              let mut locked = self.inner.lock().await;
+              let mut out = None;
+              if let Some(m) = locked
+                .store
+                .group_chats
+                .iter_mut()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.messages.iter_mut().find(|m| m.id == msg_id))
+              {
+                if m.error.as_deref() != Some("已手动停止接力") {
+                  m.status = GroupReplyStatus::Reconciling;
+                  m.error = None;
+                  let cloned = m.clone();
+                  locked.persist_or_notify(MessageWrites::Only(msg_id));
+                  out = Some(cloned);
+                }
+              }
+              out
+            };
+            if let Some(patched_msg) = patch_opt {
+              Self::emit_group_message_patch(app, group_id, &patched_msg);
+              self.spawn_group_auto_reconcile(
+                app.clone(),
+                group_id.to_string(),
+                msg_id.to_string(),
+                fallback_err,
+              );
+            }
+            return None;
+          }
           "error" => {
             let final_text = if !text.is_empty() {
               text
@@ -2544,6 +3108,7 @@ impl SessionManager {
             GroupReplyStatus::Queued
               | GroupReplyStatus::Sending
               | GroupReplyStatus::Streaming
+              | GroupReplyStatus::Reconciling
               | GroupReplyStatus::WaitingApproval
           )
         {
@@ -2556,6 +3121,11 @@ impl SessionManager {
           msg.status = GroupReplyStatus::Error;
           msg.error = Some("已手动停止接力".to_string());
           msg.pending_approval = None;
+          if !msg.content.trim().is_empty() || !msg.media.is_empty() {
+            if let Some(task) = msg.task.as_mut() {
+              task.submission_unconfirmed = false;
+            }
+          }
         }
       }
       for card in &mut locked.store.group_chats[g_idx].task_cards {
@@ -2592,6 +3162,7 @@ impl SessionManager {
     #[cfg(not(desktop))]
     let _ = desktop_approval_ids;
     self.cancel_group_cue_watchers_for_group(&group_id);
+    self.cancel_group_muse_watchers_for_group(&group_id);
     self.cancel_group_dot_watchers_for_group(&group_id);
     self.emit_snapshot(app, &snap);
     Ok(snap)
@@ -2786,8 +3357,7 @@ impl SessionManager {
       let (stage_inst, fallback_stage_inst, attachment) =
         Self::build_group_review_stage(member_key, stage_label.as_deref(), &completed);
 
-      let reply_opt = self
-        .run_group_member_turn_with_failover(
+      let reply_opt = Box::pin(self.run_group_member_turn_with_failover(
           &app,
           &group_id,
           member_key,
@@ -2799,7 +3369,7 @@ impl SessionManager {
           attachment.as_ref(),
           0,
           auto_ch.as_ref(),
-        )
+        ))
         .await;
 
       if let Some((actual_key, reply_text)) = reply_opt {
@@ -2885,11 +3455,10 @@ impl SessionManager {
     let (actual_key, reply_text) = if let Some(reply) = recovered_reply {
       (member_key, reply)
     } else {
-      match self
-        .run_group_member_turn_with_failover(
+      match Box::pin(self.run_group_member_turn_with_failover(
           &app, &group_id, &member_key, &msg_id, &user_msg_id, &raw_user_content,
           stage_hint.as_deref(), None, None, hop_depth, auto_ch.as_ref(),
-        )
+        ))
         .await
       {
         Some(reply) => reply,
@@ -2916,13 +3485,18 @@ impl SessionManager {
                     GroupReplyStatus::Queued
                       | GroupReplyStatus::Sending
                       | GroupReplyStatus::Streaming
+                      | GroupReplyStatus::Reconciling
                       | GroupReplyStatus::WaitingApproval
                   )
               });
-              let card_idx = g.task_cards.iter().position(|c| {
-                linked_card_id.as_deref().is_some_and(|cid| c.id == cid)
-                  || c.root_user_msg_id.as_deref() == Some(user_msg_id.as_str())
-              });
+              let card_idx = if msg_status == GroupReplyStatus::Reconciling {
+                None
+              } else {
+                g.task_cards.iter().position(|c| {
+                  linked_card_id.as_deref().is_some_and(|cid| c.id == cid)
+                    || c.root_user_msg_id.as_deref() == Some(user_msg_id.as_str())
+                })
+              };
               if let Some(c_idx) = card_idx {
                 let prev_card = g.task_cards[c_idx].clone();
                 let err_reason = if msg_status == GroupReplyStatus::WaitingApproval {
@@ -3222,6 +3796,7 @@ impl SessionManager {
             GroupReplyStatus::Queued
               | GroupReplyStatus::Sending
               | GroupReplyStatus::Streaming
+              | GroupReplyStatus::Reconciling
               | GroupReplyStatus::WaitingApproval
           )
       });
@@ -3366,6 +3941,7 @@ impl SessionManager {
           let mut next_task = GroupReplyTask::new(&user_msg_id, &relay_prompt, GroupTaskKind::A2aRelay);
           next_task.instruction = target_step_instr;
           next_task.task_card_id = linked_card_id.clone();
+          next_task.source_msg_id = Some(msg_id.clone());
           locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
             id: reply_msg_id.clone(),
             role: "assistant".to_string(),
@@ -3512,13 +4088,13 @@ impl SessionManager {
     };
     let Ok(_run_guard) = run_lock.try_lock() else { return };
     let stop_ver = self.group_stop_version(&group_id);
-    let (max_rounds, commander_alias, workers, saved_instruction) = {
+    let (max_rounds, mut commander_alias, mut workers, saved_instruction) = {
       let mut locked = self.inner.lock().await;
       let Some(group_index) = locked.store.group_chats.iter().position(|group| group.id == group_id)
       else {
         return;
       };
-      let max_rounds = locked.store.group_chats[group_index].max_relay_hops.clamp(1, 3);
+      let max_rounds = locked.store.group_chats[group_index].max_relay_hops.clamp(1, 8);
       let commander_alias = Self::resolve_member_alias_locked(&locked, &commander_key)
         .unwrap_or_else(|| "指挥官".to_string());
       let workers = Self::commander_workers(&locked, group_index, &commander_key);
@@ -3543,16 +4119,24 @@ impl SessionManager {
       commander_key.provider_id.is_hark(),
     ));
     let (actual_cmd_key, first_reply, start_round) = if let Some((reply, completed_round)) = recovered_reply {
-      (commander_key, reply, completed_round + 1)
+      (commander_key.clone(), reply, completed_round + 1)
     } else {
-      let Some((actual_key, reply)) = self
-        .run_group_member_turn_with_failover(
+      let Some((actual_key, reply)) = Box::pin(self.run_group_member_turn_with_failover(
           &app, &group_id, &commander_key, &initial_cmd_msg_id, &user_msg_id, &raw_user_content,
           Some(&init_stage), None, None, 0, initial_auto_ch.as_ref(),
-        ).await
+        ))
+        .await
       else {
         return;
       };
+      if actual_key != commander_key {
+        let locked = self.inner.lock().await;
+        if let Some(group_index) = locked.store.group_chats.iter().position(|group| group.id == group_id) {
+          commander_alias = Self::resolve_member_alias_locked(&locked, &actual_key)
+            .unwrap_or_else(|| "指挥官".to_string());
+          workers = Self::commander_workers(&locked, group_index, &actual_key);
+        }
+      }
       (actual_key, reply, 1)
     };
 
@@ -3611,7 +4195,13 @@ impl SessionManager {
         let already_dispatched = messages.iter().any(|message| same_round(message, GroupTaskKind::CommanderWorker));
         if already_dispatched && messages.iter().any(|message|
           same_round(message, GroupTaskKind::CommanderWorker) &&
-            matches!(message.status, GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming)
+            matches!(
+              message.status,
+              GroupReplyStatus::Queued
+                | GroupReplyStatus::Sending
+                | GroupReplyStatus::Streaming
+                | GroupReplyStatus::Reconciling
+            )
         ) {
           return;
         }
@@ -3678,15 +4268,14 @@ impl SessionManager {
           if idx > 0 {
             tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 150)).await;
           }
-          manager
-            .run_group_member_turn_with_failover(
+          Box::pin(manager.run_group_member_turn_with_failover(
               app, group_id, &member, &msg_id, user_msg_id, prompt,
               Some(&instruction),
               None,
               None,
               round,
               None,
-            )
+            ))
             .await
         }
         });
@@ -3748,8 +4337,7 @@ impl SessionManager {
         (sid, synth_inst)
       };
 
-      let Some((_, synth_reply)) = self
-        .run_group_member_turn_with_failover(
+      let Some((_, synth_reply)) = Box::pin(self.run_group_member_turn_with_failover(
           &app,
           &group_id,
           &actual_cmd_key,
@@ -3761,7 +4349,7 @@ impl SessionManager {
           None,
           round,
           None,
-        )
+        ))
         .await
       else {
         break;
