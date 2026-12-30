@@ -629,6 +629,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   // 最低版本强制升级同样会把用户推回官方版。Lite 更新只走自有仓库重新构建。
   let current_version = app.package_info().version.to_string();
   return Ok(UpdateCheckResult {
+    edition: current_edition().to_string(),
     current_version: current_version.clone(),
     latest_version: current_version,
     has_update: false,
