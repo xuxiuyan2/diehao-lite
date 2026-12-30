@@ -57,8 +57,32 @@ impl SessionManager {
       }
       return res;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
+      let base_key = base_account_key(key);
+      let (in_warm_pool, profile_dir) = {
+        let locked = self.inner.lock().await;
+        (
+          locked.warm_pool.contains_key(key) || locked.warm_pool.contains_key(&base_key),
+          locked.app_data_dir.join("profiles").join(&key.uuid),
+        )
+      };
+      if !in_warm_pool {
+        if let Some(deferred) = Self::load_deferred_windows_cookies(&profile_dir) {
+          let hdr = Self::build_cookie_header_for_hosts(&deferred.specs, &hosts);
+          if !hdr.trim().is_empty() {
+            return Ok(hdr);
+          }
+        }
+      }
+      let now = now_ms();
+      if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
+        if let Some((cached, ts)) = cache.get(&base_key) {
+          if now.saturating_sub(*ts) < 900_000 && !cached.trim().is_empty() {
+            return Ok(cached.clone());
+          }
+        }
+      }
       let specs = self
         .read_windows_cookie_specs_for_hosts(app, key, hosts)
         .await?;
@@ -89,7 +113,7 @@ impl SessionManager {
           .join("; "),
       );
     }
-    #[cfg(not(any(target_os = "macos", windows, mobile)))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux", mobile)))]
     {
       let _ = (app, key, hosts);
       Ok(String::new())
@@ -146,12 +170,12 @@ impl SessionManager {
         .await
         .unwrap_or_default()
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let all_specs = self
       .read_windows_cookie_specs_for_hosts(app, key, hosts)
       .await
       .unwrap_or_default();
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     let all_specs: Vec<platform::ImportedCookieSpec> = Vec::new();
 
     let missing = crate::protocol_xiaodou::collect_missing_xiaodou_root_cookies(&all_specs);
@@ -362,15 +386,7 @@ impl SessionManager {
       let now = std::time::Instant::now();
       state.nonces.retain(|_, p| p.expires_at > now);
       if let Some(ref n) = nonce {
-        if let Some(p) = state.nonces.remove(n.as_str()) {
-          (Some(p), Some(n.clone()))
-        } else if state.nonces.len() == 1 {
-          let only_key = state.nonces.keys().next().cloned();
-          let p = only_key.and_then(|k| state.nonces.remove(&k));
-          (p, None)
-        } else {
-          (None, None)
-        }
+        (state.nonces.remove(n.as_str()), Some(n.clone()))
       } else if state.nonces.len() == 1 {
         let only_key = state.nonces.keys().next().cloned();
         let p = only_key.and_then(|k| state.nonces.remove(&k));
@@ -380,24 +396,9 @@ impl SessionManager {
       }
     };
 
-    let fallback_uuid = if pending.is_none() {
+    let fallback_uuid = if pending.is_none() && nonce.is_none() {
       let locked = self.inner.lock().await;
-      if let Some(w) = locked.cue_browser_waiting_uuid.clone() {
-        Some(w)
-      } else {
-        let pending_cues: Vec<String> = locked
-          .store
-          .accounts
-          .iter()
-          .filter(|a| a.provider_id.is_cue() && a.auth_state != AuthState::Authenticated)
-          .map(|a| a.uuid.clone())
-          .collect();
-        if pending_cues.len() == 1 {
-          pending_cues.into_iter().next()
-        } else {
-          None
-        }
-      }
+      locked.cue_browser_waiting_uuid.clone()
     } else {
       None
     };
@@ -835,6 +836,11 @@ impl SessionManager {
       return;
     }
 
+    let is_visible_extra = Self::is_view_visible_for_popup(
+      &self.active_view_id,
+      &self.visible_extra_view_ids,
+      view_instance_id,
+    );
     {
       let locked = self.inner.lock().await;
       let matches = locked
@@ -842,7 +848,7 @@ impl SessionManager {
         .as_ref()
         .map(|s| s.account_key == key && s.view_instance_id == view_instance_id)
         .unwrap_or(false);
-      if !matches {
+      if !matches && !is_visible_extra {
         return;
       }
     }
@@ -860,7 +866,7 @@ impl SessionManager {
         .as_ref()
         .map(|s| s.account_key == key && s.view_instance_id == view_instance_id)
         .unwrap_or(false);
-      if !matches {
+      if !matches && !is_visible_extra {
         None
       } else {
         locked.notice = Some(match open_res {
@@ -896,7 +902,7 @@ impl SessionManager {
 
     let nonce = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
-    #[cfg(any(target_os = "macos", windows, target_os = "ios", target_os = "android"))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux", target_os = "ios", target_os = "android"))]
     let auth_url = {
       let scheme = if cfg!(desktop) { "cuedev" } else { "cue" };
       format!(
@@ -913,7 +919,7 @@ impl SessionManager {
       return self.apply_cue_token_and_verify(app, &uuid, &token).await;
     }
 
-    #[cfg(any(target_os = "macos", windows, target_os = "android"))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux", target_os = "android"))]
     {
       #[cfg(desktop)]
       self.ensure_cue_listener(app).await?;
@@ -980,7 +986,7 @@ impl SessionManager {
       return Ok(snap);
     }
 
-    #[cfg(not(any(target_os = "macos", windows, target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux", target_os = "ios", target_os = "android")))]
     {
       let _ = (app, nonce);
       Err("当前平台请点击「打开系统浏览器登录」，登录后粘贴 Token 或 Cookie".to_string())
@@ -1477,7 +1483,9 @@ impl SessionManager {
           .await;
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(_) => {
-        self.apply_logged_out_state(app, key, 0).await;
+        self
+          .apply_logged_out_state_with_reason(app, key, 0, "cue_sync_messages_needs_auth")
+          .await;
       }
       _ => {}
     }
@@ -1626,7 +1634,9 @@ impl SessionManager {
         match outcome {
           crate::protocol_cue::CueListenerOutcome::Stopped => break,
           crate::protocol_cue::CueListenerOutcome::NeedsAuth(_) => {
-            mgr.apply_logged_out_state(&app_h, key, 0).await;
+            mgr
+              .apply_logged_out_state_with_reason(&app_h, key, 0, "cue_ws_needs_auth")
+              .await;
             break;
           }
           crate::protocol_cue::CueListenerOutcome::Disconnected(_) => {
@@ -1691,13 +1701,19 @@ impl SessionManager {
         self.emit_snapshot(app, &snap);
         return Ok(snap);
       }
-      self.apply_logged_out_state(app, key, 0).await;
+      self
+        .apply_logged_out_state_with_reason(app, key, 0, "cue_refresh_missing_token")
+        .await;
       return Ok(self.get_snapshot().await);
     }
 
     match crate::protocol_cue::check_session(proxy_url.as_ref(), &cookie_header).await {
       crate::protocol_client::ProtocolOutcome::Ok(identity) => {
         let resolved_id = identity.email.or(identity.name);
+        {
+          let mut locked = self.inner.lock().await;
+          locked.account_page_errors.remove(&key);
+        }
         let _ = self
           .apply_detected_metadata(
             app,
@@ -1730,10 +1746,20 @@ impl SessionManager {
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(_) => {
         self.stop_cue_realtime_listener(&uuid);
-        self.apply_logged_out_state(app, key, 0).await;
+        self
+          .apply_logged_out_state_with_reason(app, key, 0, "cue_refresh_needs_auth")
+          .await;
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
+        crate::observability::log_account_audit(
+          key.provider_id.as_str(),
+          &key.uuid,
+          "refresh_status",
+          "proxy_error",
+          &err,
+        );
         let mut locked = self.inner.lock().await;
+        locked.account_page_errors.insert(key, format!("proxy:{err}"));
         locked.notice = Some(err);
         let snap = Self::snapshot_from_locked(&locked);
         drop(locked);
@@ -1890,7 +1916,9 @@ impl SessionManager {
         Ok(snap)
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
-        self.apply_logged_out_state(app, key, 0).await;
+        self
+          .apply_logged_out_state_with_reason(app, key, 0, "cue_sync_agents_needs_auth")
+          .await;
         Err(m)
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => Err(m),
@@ -2416,9 +2444,12 @@ impl SessionManager {
       #[cfg(target_os = "macos")]
       {
         let _ = &profile_dir;
-        builder = builder
-          .data_store_identifier(*parsed_uuid.as_bytes())
-          .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+        builder = if platform::macos_supports_persistent_data_stores() {
+          builder.data_store_identifier(*parsed_uuid.as_bytes())
+        } else {
+          builder.incognito(true)
+        }
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
       }
 
       #[cfg(not(target_os = "macos"))]
@@ -2427,14 +2458,21 @@ impl SessionManager {
         builder = builder.data_directory(profile_dir.clone());
       }
 
-      #[cfg(windows)]
+      #[cfg(target_os = "linux")]
       if let Some(ref upstream) = proxy_url {
-        let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
-        builder = if effective.port().is_some() {
-          builder.proxy_url(effective)
+        if let Ok(effective) = crate::proxy_bridge::resolve_local_http_proxy(upstream) {
+          builder = builder.proxy_url(effective);
+        }
+      }
+
+      #[cfg(windows)]
+      {
+        if let Some(ref upstream) = proxy_url {
+          let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
+          builder = builder.additional_browser_args(&platform::windows_proxy_browser_args(&effective));
         } else {
-          builder.additional_browser_args(&platform::windows_proxy_browser_args(&effective))
-        };
+          builder = builder.additional_browser_args(platform::WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS);
+        }
       }
 
       let popup = builder
@@ -2445,6 +2483,7 @@ impl SessionManager {
 
       #[cfg(target_os = "macos")]
       if let Some(wv) = app.get_webview(&label) {
+        platform::hydrate_macos13_webview_cookies(app, &wv, parsed_uuid, false).await;
         let _ = platform::configure_desktop_proxy(&wv, proxy_url.clone()).await;
       }
 
@@ -2461,7 +2500,7 @@ impl SessionManager {
           if app_bg.get_webview_window(&label_bg).is_none() {
             break;
           }
-          #[cfg(windows)]
+          #[cfg(any(windows, target_os = "linux"))]
           let cookie_hdr_opt = if let Some(wv) = app_bg.get_webview(&label_bg) {
             if let Ok(doubao_url) = Url::parse("https://www.doubao.com/") {
               Self::read_windows_webview_cookies(wv, doubao_url)
@@ -2474,7 +2513,7 @@ impl SessionManager {
           } else {
             mgr.read_xiaodou_cookie_header_for_key(&app_bg, &key_bg).await.ok()
           };
-          #[cfg(not(windows))]
+          #[cfg(not(any(windows, target_os = "linux")))]
           let cookie_hdr_opt = mgr.read_xiaodou_cookie_header_for_key(&app_bg, &key_bg).await.ok();
 
           if let Some(hdr) = cookie_hdr_opt {
