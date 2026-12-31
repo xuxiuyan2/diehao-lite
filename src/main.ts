@@ -4,6 +4,14 @@ import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 import { renderStreamingMarkdownBlocks } from "./features/groupChat/streamMarkdown";
 import {
+  LOGO_CUE,
+  LOGO_DOT,
+  LOGO_GEMINI,
+  LOGO_HARK,
+  LOGO_MUSE,
+  LOGO_XIAODOU,
+} from "./provider_logos";
+import {
   formatIpPurityTierLabel,
   parseProxyGeo,
   renderIpPurityCardHtml,
@@ -2479,13 +2487,15 @@ const directAttachedFiles: Record<string, DirectDraftAttachment[]> = {};
 
 type ProviderLogoSpec = { src: string; fullBleed: boolean; monoDark?: boolean };
 
+// Inlined data URIs (see provider_logos.ts): /logos/*.png never shipped in
+// the packaged app, so the avatar corner badge rendered a broken image.
 const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
-  muse: { src: "/logos/muse.png", fullBleed: true },
-  hark: { src: "/logos/hark.svg", fullBleed: false, monoDark: true },
-  cue: { src: "/logos/cue.png", fullBleed: true },
-  xiaodou: { src: "/logos/xiaodou.png", fullBleed: true },
-  dot: { src: "/logos/dot.png", fullBleed: false },
-  gemini: { src: "/logos/gemini.svg", fullBleed: true },
+  muse: { src: LOGO_MUSE, fullBleed: true },
+  hark: { src: LOGO_HARK, fullBleed: false, monoDark: true },
+  cue: { src: LOGO_CUE, fullBleed: true },
+  xiaodou: { src: LOGO_XIAODOU, fullBleed: true },
+  dot: { src: LOGO_DOT, fullBleed: false },
+  gemini: { src: LOGO_GEMINI, fullBleed: true },
 };
 
 const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set(["grok", "instinct", "gemini"]);
@@ -5223,23 +5233,7 @@ function markWinSeen(winId: string): void {
   saveStringSetStorage(SEEN_WINS_KEY, set);
 }
 
-function getUnreadAnnouncementsCount(): number {
-  const seen = getSeenAnnouncementsSet();
-  return (welfareState.announcements?.items ?? []).filter((it) => !seen.has(announcementToken(it))).length;
-}
-
-function getGlobalUnreadBadgeCount(): number {
-  return getUnreadAnnouncementsCount() + getUnclaimedWinsCount();
-}
-
-function renderAnnouncementsTopbarBtn(mobile: boolean): string {
-  const count = getGlobalUnreadBadgeCount();
-  const hasDot = count > 0;
-  const id = mobile ? "mobile-announcements-btn" : "topbar-announcements-btn";
-  const cls = mobile ? "ghost-icon-btn ann-entry-btn" : "glass-icon-pill ann-entry-btn";
-  return `<button id="${id}" class="${cls} ${hasDot ? "has-unread" : ""}" data-open-announcements="1" type="button" title="${tHtml("公告中心")}" aria-label="${tHtml("公告中心")}">${ICON_MEGAPHONE}${hasDot ? `<span class="ann-unread-dot" aria-hidden="true"></span>` : ""}</button>`;
-}
-
+// Lite: announcements (megaphone) topbar entry removed at user request.
 function renderGlobalNoticeStrip(mode: "desktop" | "mobile"): string {
   const seenAnn = getSeenAnnouncementsSet();
   const bannerAnn = (welfareState.announcements?.items ?? []).find(
@@ -7455,10 +7449,14 @@ function renderDesktopSplitSocialListCol(
   `;
 }
 
+// Lite: topbar login pill + sync icon removed at user request. Login was the
+// official Diehao account (no official endpoint compiled into Lite; the
+// self-hosted-server login remains reachable from the mobile profile card).
+// Sync is the retained encrypted sync (LAN/WebDAV/self-hosted); its entry
+// remains in the mobile quick menu and profile page.
 function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
   const isMac = state.platform === "macos";
   const kbdText = isMac ? "⌘K" : "Ctrl K";
-  const syncInd = getCloudSyncIndicator(state);
   const remoteCount = (state.remoteHosts ?? []).length;
   const winControls = renderWindowsCaptionControls(state.platform);
 
@@ -7496,10 +7494,8 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           <button class="lg-topbar-chip ${desktopTab === "pools" ? "active" : ""}" data-desktop-tab="pools" type="button">${tHtml("代理池")}</button>
           <button class="lg-topbar-chip ${desktopTab === "notes" ? "active" : ""}" data-desktop-tab="notes" type="button">${tHtml("笔记本")}</button>
           ${extTabsHtml}
-          <button id="topbar-thanks-btn" class="lg-topbar-chip thanks-chip ${modal.kind === "thanks" ? "active" : ""}" title="${tHtml("特别感谢 · 赞赏支持名单")}" type="button">♥ ${tHtml("特别感谢")}</button>
           ${renderSponsorsTopbarChip()}
           ${renderWelfareTopbarChip()}
-          ${renderAnnouncementsTopbarBtn(false)}
           ${splitModeControlHtml}
         </div>
       </div>
@@ -7530,19 +7526,6 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           <button class="glass-seg-btn icon-pill ${themeMode === "dark" ? "active" : ""}" data-appearance-theme="dark" title="${tHtml("夜晚")}" type="button">${ICON_THEME_DARK}</button>
           <button class="glass-seg-btn icon-pill ${themeMode === "system" ? "active" : ""}" data-appearance-theme="system" title="${tHtml("跟随系统")}" type="button">${ICON_THEME_SYSTEM}</button>
         </div>
-        ${(() => {
-          const acct = state.cloudAccount;
-          const loggedIn = Boolean(acct?.loggedIn);
-          const acctName = acct?.username?.trim() || "";
-          const initial = acctName ? acctName[0].toUpperCase() : "U";
-          const isPro = isEffectiveAccountPro(state);
-          const showProUi = shouldShowProAccountUi(state);
-          if (!loggedIn) {
-            return `<button id="open-account-btn" class="glass-account-pill" title="${tHtml("登录或注册叠号账号")}" type="button"><span class="glass-account-icon">${ICON_ME}</span><span>${tHtml("登录")}</span></button>`;
-          }
-          return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("管理叠号账号：{0}", acctName)}" type="button"><span class="glass-account-avatar">${escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${showProUi && isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
-        })()}
-        <button id="sync-btn" class="glass-icon-pill ${syncInd?.dotClass === "online" ? "active" : ""}" title="${escapeHtml(syncInd ? syncInd.tooltip : t("多端加密同步"))}" type="button">${ICON_SYNC}</button>
         ${updateState.result?.hasUpdate || updateState.result?.hotUpdateAvailable || updateState.result?.graceUpdateRequired || updateState.result?.forceUpdateRequired ? `<button id="check-update-btn" class="lg-topbar-chip active" title="${tHtml("发现新版本")}" type="button">${tHtml("更新")}</button>` : ""}
         ${winControls}
       </div>
@@ -10493,7 +10476,7 @@ function resolveAccountAvatarUrl(
     }
     return acc.avatarUrl;
   }
-  if (acc?.providerId === "dot") return "/logos/dot.png";
+  if (acc?.providerId === "dot") return LOGO_DOT;
   return undefined;
 }
 
@@ -18219,7 +18202,6 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     <div class="mobile-im-header wx-mob-header">
       <div class="mobile-im-title">${tHtml("叠号")}</div>
       <div class="mobile-im-header-actions">
-        ${renderAnnouncementsTopbarBtn(true)}
         <button id="mobile-chat-multiselect-btn" class="ghost-icon-btn ${chatMultiSelectMode ? "active" : ""}" type="button" title="${tHtml("多选管理")}" aria-label="${tHtml("多选管理")}">${ICON_MULTI_SELECT}</button>
         <button id="mobile-account-groups-btn" class="ghost-icon-btn ${effectiveGroupFilter !== ACCOUNT_GROUP_ALL ? "active" : ""}" data-open-account-groups="${escapeHtml(effectiveFilter)}" type="button" title="${tHtml("账号分组管理")}" aria-label="${tHtml("账号分组管理")}">${ICON_ACCOUNT_GROUP}</button>
         <button id="mobile-chat-sort-toggle-btn" class="ghost-icon-btn mobile-sort-btn ${desktopChatSortMode === "recent" ? "active" : ""}" data-chat-sort-toggle="1" type="button" title="${desktopChatSortMode === "recent" ? tHtml("当前：新消息置前（点击切回固定顺序）") : tHtml("当前：固定顺序，可拖动排序（点击切为新消息置前）")}" aria-label="${tHtml("消息列表排序")}">${ICON_SORT}<span>${desktopChatSortMode === "recent" ? tHtml("最近") : tHtml("固定")}</span></button>
@@ -24891,11 +24873,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#update-github-btn")?.addEventListener("click", () => {
     void invoke("open_external_url", { url: PROJECT_GITHUB_URL }).catch(() => {});
-  });
-
-  document.querySelector("#topbar-thanks-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "none") return;
-    void openSpecialThanksModal(false);
   });
 
   document.querySelector("#thanks-refresh-btn")?.addEventListener("click", () => {
@@ -38170,14 +38147,22 @@ async function bootstrap(): Promise<void> {
     (ev) => {
       const target = ev.target;
       if (!(target instanceof HTMLImageElement)) return;
+      // Provider logo badge: never leave a broken-image placeholder behind.
+      if (
+        target.classList.contains("wx-micro-logo") ||
+        target.classList.contains("cat-logo-img")
+      ) {
+        const badge = target.closest(".wx-micro-badge");
+        if (badge instanceof HTMLElement) badge.style.display = "none";
+        else target.style.display = "none";
+        return;
+      }
       if (
         !target.classList.contains("wx-avatar-img") &&
         !target.classList.contains("avatar-photo")
       ) {
         return;
       }
-      const src = target.getAttribute("src") || "";
-      if (src.startsWith("/logos/")) return;
       const fallbackText = (target.dataset.avatarFallback || "#").trim() || "#";
       const parent = target.parentElement;
       if (!parent) return;
